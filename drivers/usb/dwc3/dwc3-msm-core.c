@@ -3643,7 +3643,7 @@ static int dwc3_msm_power_collapse_por(struct dwc3_msm *mdwc)
 	if (!mdwc->ip)
 		mdwc->ip = DWC3_GSNPS_ID(dwc3_msm_read_reg(mdwc->base, DWC3_GSNPSID));
 
-	if (mdwc->dynamic_disable)
+	if (mdwc->dynamic_disable && mdwc->drd_state != DRD_STATE_UNDEFINED)
 		return -EINVAL;
 
 	/*
@@ -5374,6 +5374,8 @@ static ssize_t dynamic_disable_store(struct device *dev, struct device_attribute
 			return count;
 		}
 
+		mdwc->dynamic_disable = true;
+		flush_work(&mdwc->resume_work);
 		flush_work(&mdwc->sm_work);
 		set_bit(ID, &mdwc->inputs);
 		clear_bit(B_SESS_VLD, &mdwc->inputs);
@@ -5381,7 +5383,6 @@ static ssize_t dynamic_disable_store(struct device *dev, struct device_attribute
 		flush_work(&mdwc->sm_work);
 		while (test_bit(WAIT_FOR_LPM, &mdwc->inputs))
 			msleep(20);
-		mdwc->dynamic_disable = true;
 		dbg_log_string("Dynamic USB disable\n");
 	} else {
 		if (!mdwc->dynamic_disable) {
@@ -7351,9 +7352,10 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 
 		mdwc->drd_state = DRD_STATE_IDLE;
 
-		/* put controller and phy in suspend if no cable connected */
-		if (test_bit(ID, &mdwc->inputs) &&
-				!test_bit(B_SESS_VLD, &mdwc->inputs)) {
+		/* put controller and phy in suspend if no cable connected or dynamically disabled */
+		if (mdwc->dynamic_disable ||
+				(test_bit(ID, &mdwc->inputs) &&
+				!test_bit(B_SESS_VLD, &mdwc->inputs))) {
 			dbg_event(0xFF, "undef_id_!bsv", 0);
 			/*
 			 * might not suspend immediately if dwc child has a
@@ -7373,6 +7375,10 @@ static void dwc3_otg_sm_work(struct work_struct *w)
 		dbg_event(0xFF, "Exit UNDEF", 0);
 		fallthrough;
 	case DRD_STATE_IDLE:
+		if (mdwc->dynamic_disable) {
+			dev_dbg(mdwc->dev, "dynamic_disable active, stay idle.\n");
+			break;
+		}
 		if (test_bit(WAIT_FOR_LPM, &mdwc->inputs)) {
 			dev_dbg(mdwc->dev, "still not in lpm, wait.\n");
 			dbg_event(0xFF, "WAIT_FOR_LPM", 0);
