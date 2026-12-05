@@ -31,6 +31,7 @@
 #include <linux/random.h>
 #include <linux/pm_qos.h>
 #include <linux/kobject.h>
+#include <linux/sysctl.h>
 
 #include <linux/bitfield.h>
 #include <linux/uaccess.h>
@@ -89,6 +90,28 @@ DEFINE_MUTEX(usb_port_peer_mutex);
 static bool blinkenlights;
 module_param(blinkenlights, bool, S_IRUGO);
 MODULE_PARM_DESC(blinkenlights, "true to cycle leds on hubs");
+
+/*
+ * Deny enumeration of new USB host devices while set (based on linux-hardened
+ * / grsecurity). Defaults to 1 at boot so hostile OTG peripherals cannot
+ * enumerate before userspace unlocks the port via /proc/sys/kernel/deny_new_usb.
+ */
+static int deny_new_usb __read_mostly = 1;
+
+#ifdef CONFIG_SYSCTL
+static struct ctl_table_header *deny_new_usb_sysctl_hdr;
+static struct ctl_table deny_new_usb_table[] = {
+	{
+		.procname	= "deny_new_usb",
+		.data		= &deny_new_usb,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= SYSCTL_ONE,
+	},
+};
+#endif
 
 /*
  * Device SATA8000 FW1.0 from DATAST0R Technology Corp requires about
@@ -5416,6 +5439,13 @@ static void hub_port_connect(struct usb_hub *hub, int port1, u16 portstatus,
 			goto done;
 		return;
 	}
+	if (READ_ONCE(deny_new_usb)) {
+		dev_info(&port_dev->dev,
+			 "denied new USB device (deny_new_usb=%d)\n",
+			 READ_ONCE(deny_new_usb));
+		status = -ENODEV;
+		goto done;
+	}
 	if (hub_is_superspeed(hub->hdev))
 		unit_load = 150;
 	else
@@ -6047,8 +6077,16 @@ int usb_hub_init(void)
 	 * over to the companion full-speed controller.
 	 */
 	hub_wq = alloc_workqueue("usb_hub_wq", WQ_FREEZABLE, 0);
-	if (hub_wq)
+	if (hub_wq) {
+#ifdef CONFIG_SYSCTL
+		deny_new_usb_sysctl_hdr = register_sysctl("kernel",
+							  deny_new_usb_table);
+		if (!deny_new_usb_sysctl_hdr)
+			pr_warn("%s: failed to register deny_new_usb sysctl\n",
+				usbcore_name);
+#endif
 		return 0;
+	}
 
 	/* Fall through if kernel_thread failed */
 	usb_deregister(&hub_driver);
@@ -6059,6 +6097,12 @@ int usb_hub_init(void)
 
 void usb_hub_cleanup(void)
 {
+#ifdef CONFIG_SYSCTL
+	if (deny_new_usb_sysctl_hdr) {
+		unregister_sysctl_table(deny_new_usb_sysctl_hdr);
+		deny_new_usb_sysctl_hdr = NULL;
+	}
+#endif
 	destroy_workqueue(hub_wq);
 
 	/*
