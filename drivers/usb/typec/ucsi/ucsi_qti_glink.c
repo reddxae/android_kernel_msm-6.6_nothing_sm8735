@@ -8,6 +8,7 @@
 
 #include <clocksource/arm_arch_timer.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/ipc_logging.h>
 #include <linux/module.h>
@@ -96,7 +97,12 @@ struct ucsi_dev {
 	struct work_struct		notify_work;
 	struct work_struct		setup_work;
 	struct work_struct		unregister_work;
+	struct delayed_work		resync_work;
 	atomic_t			state;
+	atomic_t			recovering;
+	u64				saved_ntfy;
+	bool				pwr_dir;
+	bool				emulate_empty_cmd;
 	bool				remoteproc_timestamp_en;
 };
 
@@ -109,6 +115,11 @@ struct remoteproc_ts {
 
 static void *ucsi_ipc_log;
 static RAW_NOTIFIER_HEAD(ucsi_glink_notifier);
+
+static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
+			 void *val, size_t val_len);
+static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
+				const void *val, size_t val_len, bool sync);
 
 int register_ucsi_glink_notifier(struct notifier_block *nb)
 {
@@ -320,15 +331,129 @@ static bool validate_ucsi_msg(unsigned int offset, size_t len)
 	return true;
 }
 
+static void ucsi_qti_resync_work(struct work_struct *work)
+{
+	struct ucsi_dev *udev = container_of(work, struct ucsi_dev,
+					     resync_work.work);
+	struct ucsi_connector *con;
+
+	mutex_lock(&udev->state_lock);
+	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_UP &&
+	    udev->ucsi && udev->ucsi->connector &&
+	    udev->ucsi->cap.num_connectors >= 1) {
+		con = &udev->ucsi->connector[0];
+		if (con && con->ucsi)
+			ucsi_connector_change(udev->ucsi, 1);
+	}
+	mutex_unlock(&udev->state_lock);
+}
+
+static void ucsi_qti_recover_ppm(struct ucsi_dev *udev)
+{
+	u64 cmd;
+	u32 cci = 0;
+	int i, rc;
+
+	if (atomic_cmpxchg(&udev->recovering, 0, 1) != 0)
+		return;
+
+	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN || !udev->ucsi)
+		goto out;
+
+	pr_warn("UCSI_CANCEL timed out; resetting PPM to recover\n");
+	ucsi_dbg("UCSI_CANCEL timed out; resetting PPM to recover\n");
+
+	cmd = UCSI_PPM_RESET;
+	rc = ucsi_qti_glink_write(udev, UCSI_CONTROL, &cmd, sizeof(cmd), false);
+	if (rc < 0)
+		goto out;
+
+	for (i = 0; i < 100; i++) {
+		msleep(20);
+		rc = ucsi_qti_read(udev->ucsi, UCSI_CCI, &cci, sizeof(cci));
+		if (rc < 0)
+			goto out;
+		if (cci & UCSI_CCI_RESET_COMPLETE)
+			break;
+		if (cci & ~UCSI_CCI_RESET_COMPLETE) {
+			rc = ucsi_qti_glink_write(udev, UCSI_CONTROL, &cmd,
+						  sizeof(cmd), false);
+			if (rc < 0)
+				goto out;
+		}
+	}
+
+	if (!(cci & UCSI_CCI_RESET_COMPLETE)) {
+		pr_err("PPM reset recovery timed out (cci=0x%08x)\n", cci);
+		goto out;
+	}
+
+	cmd = UCSI_SET_NOTIFICATION_ENABLE |
+	      (READ_ONCE(udev->saved_ntfy) ?: UCSI_ENABLE_NTFY_ALL);
+	rc = ucsi_qti_glink_write(udev, UCSI_CONTROL, &cmd, sizeof(cmd), true);
+	if (rc == 0) {
+		cmd = UCSI_ACK_CC_CI | UCSI_ACK_COMMAND_COMPLETE;
+		ucsi_qti_glink_write(udev, UCSI_CONTROL, &cmd, sizeof(cmd), true);
+	}
+
+	pr_info("PPM reset recovery completed\n");
+	ucsi_dbg("PPM reset recovery completed\n");
+	schedule_delayed_work(&udev->resync_work, msecs_to_jiffies(200));
+
+out:
+	atomic_set(&udev->recovering, 0);
+}
+
 #define CONN_STAT_REQD	1
 static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
 			       const void *val, size_t val_len, bool sync)
 {
 	struct ucsi_write_buf_req_msg ucsi_buf = { { 0 } };
+	bool need_ppm_reset = false;
+	u64 cmd = 0;
 	int rc;
 
 	if (!validate_ucsi_msg(offset, val_len))
 		return -EINVAL;
+
+	if (offset == UCSI_CONTROL && val_len == sizeof(u64)) {
+		memcpy(&cmd, val, sizeof(cmd));
+
+		if (UCSI_COMMAND(cmd) == UCSI_SET_NOTIFICATION_ENABLE) {
+			u64 ntfy = cmd & ~0xffULL;
+
+			if (ntfy)
+				WRITE_ONCE(udev->saved_ntfy, ntfy);
+		}
+	}
+
+	/*
+	 * Emulate upstream UCSI_NO_PARTNER_PDOS quirk for Qualcomm PMIC GLINK
+	 * ADSP firmware: querying Partner Sink PDOs (or Partner Source PDOs
+	 * while acting as power Source) permanently wedges ADSP PPM in
+	 * UCSI_CCI_BUSY and ignores UCSI_CANCEL.
+	 */
+	if (sync && offset == UCSI_CONTROL && val_len == sizeof(u64)) {
+		if (READ_ONCE(udev->emulate_empty_cmd)) {
+			WRITE_ONCE(udev->emulate_empty_cmd, false);
+			if (UCSI_COMMAND(cmd) == UCSI_ACK_CC_CI &&
+			    !(cmd & UCSI_ACK_CONNECTOR_CHANGE)) {
+				ucsi_dbg("emulated ack for skipped command\n");
+				return 0;
+			}
+		}
+
+		if (UCSI_COMMAND(cmd) == UCSI_GET_PDOS &&
+		    (cmd & UCSI_GET_PDOS_PARTNER_PDO(1)) &&
+		    (READ_ONCE(udev->pwr_dir) || !(cmd & UCSI_GET_PDOS_SRC_PDOS))) {
+			ucsi_dbg("skip partner GET_PDOS cmd=0x%llx pwr_dir=%u\n",
+				 cmd, READ_ONCE(udev->pwr_dir));
+			WRITE_ONCE(udev->emulate_empty_cmd, true);
+			return 0;
+		}
+	} else if (READ_ONCE(udev->emulate_empty_cmd)) {
+		WRITE_ONCE(udev->emulate_empty_cmd, false);
+	}
 
 	ucsi_log(udev, sync ? "sync_write:" : "async_write:", offset,
 			(u8 *)val, val_len);
@@ -346,8 +471,8 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
 	reinit_completion(&udev->write_ack);
 
 	if (sync) {
-		set_bit(CMD_PENDING, &udev->flags);
 		reinit_completion(&udev->sync_write_ack);
+		set_bit(CMD_PENDING, &udev->flags);
 	}
 
 	rc = pmic_glink_write(udev->client, &ucsi_buf,
@@ -371,8 +496,25 @@ static int ucsi_qti_glink_write(struct ucsi_dev *udev, unsigned int offset,
 		rc = wait_for_completion_timeout(&udev->sync_write_ack,
 					msecs_to_jiffies(UCSI_WAIT_TIME_MS));
 		if (!rc) {
-			pr_err("timed out for sync_write_ack\n");
-			rc = -ETIMEDOUT;
+			u8 cmd_id = val_len > 0 ? ((const u8 *)val)[0] : 0;
+
+			pr_err("timed out for sync_write_ack (cmd=0x%02x)\n", cmd_id);
+			ucsi_dbg("timed out for sync_write_ack (cmd=0x%02x)\n", cmd_id);
+			if (cmd_id == UCSI_ACK_CC_CI) {
+				rc = -ETIMEDOUT;
+			} else if (cmd_id == UCSI_CANCEL) {
+				need_ppm_reset = true;
+				rc = -ETIMEDOUT;
+			} else if (atomic_read(&udev->recovering)) {
+				rc = -ETIMEDOUT;
+			} else {
+				/*
+				 * Return 0 so ucsi_exec_command() reads CCI and
+				 * issues UCSI_CANCEL if UCSI_CCI_BUSY is set
+				 * (otherwise returns -EIO).
+				 */
+				rc = 0;
+			}
 			goto out;
 		} else {
 			rc = 0;
@@ -390,6 +532,10 @@ out:
 		clear_bit(CMD_PENDING, &udev->flags);
 
 	mutex_unlock(&udev->write_lock);
+
+	if (need_ppm_reset)
+		ucsi_qti_recover_ppm(udev);
+
 	return rc;
 }
 
@@ -458,6 +604,9 @@ static void ucsi_qti_notify(struct ucsi_dev *udev, unsigned int offset,
 	mutex_unlock(&udev->notify_lock);
 
 	if (cmd_requested && offset == UCSI_MESSAGE_IN) {
+		WRITE_ONCE(udev->pwr_dir,
+			   !!(status->flags & UCSI_CONSTAT_PWR_DIR));
+
 		entry = kzalloc(sizeof(*entry), GFP_KERNEL);
 		if (!entry)
 			return;
@@ -498,6 +647,22 @@ static int ucsi_qti_read(struct ucsi *ucsi, unsigned int offset,
 
 	if (atomic_read(&udev->state) == PMIC_GLINK_STATE_DOWN)
 		return 0;
+
+	if (READ_ONCE(udev->emulate_empty_cmd)) {
+		if (offset == UCSI_CCI && val_len == sizeof(u32)) {
+			u32 cci = UCSI_CCI_COMMAND_COMPLETE;
+
+			memcpy(val, &cci, sizeof(cci));
+			ucsi_log(udev, "emul_read:", offset, (u8 *)val, val_len);
+			return 0;
+		}
+		if (offset == UCSI_MESSAGE_IN) {
+			memset(val, 0, val_len);
+			ucsi_log(udev, "emul_read:", offset, (u8 *)val, val_len);
+			return 0;
+		}
+		WRITE_ONCE(udev->emulate_empty_cmd, false);
+	}
 
 	ucsi_buf.hdr.owner = MSG_OWNER_UC;
 	ucsi_buf.hdr.type = MSG_TYPE_REQ_RESP;
@@ -618,6 +783,9 @@ static void ucsi_qti_state_cb(void *priv, enum pmic_glink_state state)
 
 	switch (state) {
 	case PMIC_GLINK_STATE_DOWN:
+		WRITE_ONCE(udev->emulate_empty_cmd, false);
+		WRITE_ONCE(udev->pwr_dir, false);
+		cancel_delayed_work_sync(&udev->resync_work);
 		cancel_work_sync(&udev->setup_work);
 		schedule_work(&udev->unregister_work);
 		break;
@@ -645,6 +813,7 @@ static int ucsi_probe(struct platform_device *pdev)
 	INIT_WORK(&udev->notify_work, ucsi_qti_notify_work);
 	INIT_WORK(&udev->setup_work, ucsi_qti_setup_work);
 	INIT_WORK(&udev->unregister_work, ucsi_qti_unregister_work);
+	INIT_DELAYED_WORK(&udev->resync_work, ucsi_qti_resync_work);
 	mutex_init(&udev->read_lock);
 	mutex_init(&udev->write_lock);
 	mutex_init(&udev->notify_lock);
@@ -654,6 +823,7 @@ static int ucsi_probe(struct platform_device *pdev)
 	init_completion(&udev->sync_write_ack);
 	atomic_set(&udev->rx_valid, 0);
 	atomic_set(&udev->state, PMIC_GLINK_STATE_UP);
+	atomic_set(&udev->recovering, 0);
 
 	client_data.id = MSG_OWNER_UC;
 	client_data.name = "ucsi";
@@ -706,6 +876,7 @@ static int ucsi_remove(struct platform_device *pdev)
 	int rc;
 
 	debugfs_remove_recursive(udev->debugfs_dir);
+	cancel_delayed_work_sync(&udev->resync_work);
 	cancel_work_sync(&udev->notify_work);
 	cancel_work_sync(&udev->setup_work);
 	if (!cancel_work_sync(&udev->unregister_work)) {
